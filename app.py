@@ -22,9 +22,10 @@ model = tf.keras.models.load_model(MODEL_PATH)
 print("✓ Model loaded successfully")
 print("Top-level layers:", [l.name for l in model.layers])
 
+# Extract the backbone (feature extractor) for Grad-CAM
 backbone = model.get_layer(BACKBONE_NAME)
 
-# All layers after the backbone form the "head"
+# Extract all layers after the backbone (the classification head)
 backbone_index = [i for i, l in enumerate(model.layers) if l.name == BACKBONE_NAME][0]
 head_layers = model.layers[backbone_index + 1 :]
 
@@ -40,7 +41,7 @@ def forward_head(x, training=False):
     Works even if you change the head later.
     """
     for layer in head_layers:
-        # Dropout and some layers accept training=...
+        # Some layers (Dropout, BatchNorm) accept training parameter
         try:
             x = layer(x, training=training)
         except TypeError:
@@ -64,12 +65,15 @@ def compute_gradcam(img_array):
         pred_index = tf.argmax(predictions[0])
         class_score = predictions[:, pred_index]
 
+    # Compute gradients and pool them to get importance weights per channel
     grads = tape.gradient(class_score, conv_outputs)
     pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
 
     conv_outputs = conv_outputs[0]  # (H, W, C)
+    # Weight each feature map by its importance
     heatmap = tf.reduce_sum(conv_outputs * pooled_grads, axis=-1)
 
+    # Apply ReLU and normalize to [0, 1]
     heatmap = tf.maximum(heatmap, 0)
     heatmap /= tf.reduce_max(heatmap) + 1e-8
 
@@ -77,16 +81,19 @@ def compute_gradcam(img_array):
 
 
 def overlay_heatmap(img_rgb, heatmap):
+    # Resize and colorize heatmap
     heatmap = cv2.resize(heatmap, IMG_SIZE)
     heatmap = np.uint8(255 * heatmap)
     heatmap = cv2.applyColorMap(heatmap, cv2.COLORMAP_JET)
 
+    # Blend original image with heatmap
     original_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
     overlay = cv2.addWeighted(original_bgr, 0.6, heatmap, 0.4, 0)
     return cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
 
 
 def img_to_base64_png(img_rgb_uint8):
+    # Convert numpy array to base64-encoded PNG
     buf = BytesIO()
     Image.fromarray(img_rgb_uint8).save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -104,24 +111,23 @@ def predict():
         if not image_base64:
             return jsonify({"error": "No image provided"}), 400
 
-        # Decode base64 -> PIL RGB
+        # Decode and preprocess image
         image_data = base64.b64decode(image_base64)
         img = Image.open(BytesIO(image_data)).convert("RGB")
         img = img.resize(IMG_SIZE)
         img_rgb = np.array(img).astype(np.uint8)
 
-        # Preprocess (ResNet50)
+        # Apply ResNet50 preprocessing
         img_array = np.expand_dims(img_rgb, axis=0).astype(np.float32)
         img_array = tf.keras.applications.resnet50.preprocess_input(img_array)
 
-        # Grad-CAM + predictions
+        # Compute Grad-CAM and predictions
         heatmap, predictions, class_idx = compute_gradcam(img_array)
 
-        # Predictions to python list
         preds = predictions.numpy()[0].tolist()
         confidence = float(preds[class_idx])
 
-        # Build response safely even if class count mismatches
+        # Build response
         response = {
             "class_index": class_idx,
             "confidence": round(confidence, 4),
@@ -130,12 +136,12 @@ def predict():
             "all_scores": {}
         }
 
-        # Map scores to your labels if sizes match; otherwise return indices
+        # Map predictions to class names if counts match
         if len(preds) == len(CLASS_NAMES):
             response["prediction"] = CLASS_NAMES[class_idx]
             response["all_scores"] = {CLASS_NAMES[i]: float(preds[i]) for i in range(len(CLASS_NAMES))}
         else:
-            # fallback: avoid crash + still return something useful
+            # Fallback if class count mismatch
             response["prediction"] = f"class_{class_idx}"
             response["all_scores"] = {f"class_{i}": float(preds[i]) for i in range(len(preds))}
             response["warning"] = "CLASS_NAMES length does not match model output classes."
